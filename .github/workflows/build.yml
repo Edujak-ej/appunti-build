@@ -2,7 +2,7 @@ name: build
 
 on:
   push:
-    paths: ['.github/workflows/build.yml']
+    paths: ['.github/workflows/build.yml', 'login.patch']
   workflow_dispatch:
 
 permissions:
@@ -36,6 +36,10 @@ jobs:
           submodules: recursive
           path: ss
 
+      - uses: actions/checkout@v6
+        with:
+          path: self
+
       - name: Patch
         run: |
           cd ss/Dependencies/SideSign
@@ -46,6 +50,7 @@ jobs:
           git apply "$RUNNER_TEMP/fix.diff"
           git diff --stat
           grep -q 'X-Apple-Client-App-Name' Sources/DeveloperPortal/Authentication.swift
+          cd ../.. && git apply ../self/login.patch && git diff --stat
 
       - run: brew install ldid xcbeautify
 
@@ -75,6 +80,7 @@ jobs:
           ldid -S"" "$FW/SideStore"
           file "$FW/SideStore" | grep -q 'shared library'
           grep -q 'X-Apple-Client-App-Name' "$FW/SideStore"
+          grep -q 'new anisette identities' "$FW/SideStore"
           zip -qry "../$OUT" Payload
           cd .. && unzip -tq "$OUT" && ls -l "$OUT" && shasum -a 256 "$OUT"
 
