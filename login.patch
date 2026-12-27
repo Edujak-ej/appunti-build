@@ -1,8 +1,8 @@
 diff --git a/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift b/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
-index 1ff9135..dac9c53 100644
+index 1ff9135..f8b67c2 100644
 --- a/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
 +++ b/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
-@@ -142,7 +142,110 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
+@@ -142,7 +142,129 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
          }
      }
      
@@ -24,18 +24,25 @@ index 1ff9135..dac9c53 100644
 +    )
 +
      private func signIn(appleID: String, password: String) async throws -> (ALTAccount, ALTAppleAPISession) {
++        // -29004, or Apple's 503 page, which refuses the Mac that's reported.
++        // Both come before Apple looks at the account.
 +        func identityRefused(_ error: Error) -> Bool {
-+            if let serverError = error as? SideSign.ServerError,
-+               case .underlyingError(let code, _) = serverError {
-+                return code == Self.anisetteIdentityRefused
++            guard let serverError = error as? SideSign.ServerError else { return false }
++            switch serverError {
++            case .underlyingError(let code, _):         return code == Self.anisetteIdentityRefused
++            case .invalidResponseFormat(let payload):   return payload.contains("503 Service")
++            default:                                    return false
 +            }
-+            return false
 +        }
 +
-+        do {
-+            return try await self.attemptSignIn(appleID: appleID, password: password)
-+        } catch where identityRefused(error) {
-+            self.debugLog("[SignInOperation] Apple refused the anisette identity (-29004); renewing it")
++        // Try the identity in use first, unless there's none or it can't be used.
++        if AnisetteConfigManager.shared.anisetteAdiBlob != nil,
++           (try? await self.getAnisetteData()) != nil {
++            do {
++                return try await self.attemptSignIn(appleID: appleID, password: password)
++            } catch where identityRefused(error) {
++                self.debugLog("[SignInOperation] Apple refused the anisette identity; renewing it")
++            }
 +        }
 +
 +        var tried = 0
@@ -82,8 +89,20 @@ index 1ff9135..dac9c53 100644
 +
 +    /// Uses `server` only, reporting the Mac it says it is. False if it can't be used.
 +    private func useAnisetteServer(_ server: String) async -> Bool {
-+        guard await AnisetteServersManager.shared.getActiveServerURLs().contains(server),
-+              let url = URL(string: server + "/v3/client_info") else { return false }
++        guard let url = URL(string: server + "/v3/client_info") else { return false }
++
++        // The list is empty until its first sync, which on-device anisette (the default) skips.
++        var servers = await AnisetteServersManager.shared.loadLocalServers()
++        if let index = servers.firstIndex(where: { $0.address == server }) {
++            if servers[index].isHidden {
++                servers[index].isHidden = false
++                await AnisetteServersManager.shared.saveLocalServers(servers)
++            }
++        } else {
++            servers.append(.init(name: url.host ?? server, address: server))
++            await AnisetteServersManager.shared.saveLocalServers(servers)
++        }
++
 +        var request = URLRequest(url: url)
 +        request.timeoutInterval = 10
 +        var info: [String: String] = [:]
