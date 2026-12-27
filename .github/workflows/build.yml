@@ -91,3 +91,4 @@ jobs:
           gh release create "v${{ github.run_number }}" "$OUT" -R "$GITHUB_REPOSITORY" \
             --title "Build ${{ github.run_number }}" \
             --notes "Build ${{ github.run_number }}"
+# giro 165425
