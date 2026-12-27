@@ -1,8 +1,8 @@
 diff --git a/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift b/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
-index 1ff9135..f8b67c2 100644
+index 1ff9135..7ed74a4 100644
 --- a/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
 +++ b/SideStore/Core/Operations/StandaloneOperations/SignInOperation.swift
-@@ -142,7 +142,129 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
+@@ -142,7 +142,140 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
          }
      }
      
@@ -17,11 +17,17 @@ index 1ff9135..f8b67c2 100644
 +        "https://ani.sidestore.io"
 +    ]
 +    private static let serversToTry = 2
-+    /// What these servers report, for when asking them times out.
-+    private static let knownMac = (
-+        clientInfo: "<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
-+        userAgent: "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0"
++    /// The Mac to report. Not the one the servers name (macOS 10.12.6): Apple
++    /// answers one that old with -22410 or -23782, and "macOS;" with HTTP 503.
++    private static let reportedMac = (
++        clientInfo: "<MacBookPro18,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
++        userAgent: "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.akd/1.0)"
 +    )
++    /// Identity provisioned as `reportedMac`. An identity only signs in as the
++    /// Mac it was provisioned as (-22410 otherwise).
++    private static let provisionedIdentityKey = "SignInOperation.identityOfReportedMac"
++    /// Identities given up on for being of another Mac or server, in one sign-in.
++    private static let maxMismatches = 3
 +
      private func signIn(appleID: String, password: String) async throws -> (ALTAccount, ALTAppleAPISession) {
 +        // -29004, or Apple's 503 page, which refuses the Mac that's reported.
@@ -35,17 +41,28 @@ index 1ff9135..f8b67c2 100644
 +            }
 +        }
 +
-+        // Try the identity in use first, unless there's none or it can't be used.
++        // -22410: the identity is of another Mac. -45061: of another server.
++        func identityMismatched(_ error: Error) -> Bool {
++            guard let serverError = error as? SideSign.ServerError,
++                  case .underlyingError(let code, _) = serverError else { return false }
++            return code == -22410 || code == -45061
++        }
++
++        // Try the identity in use first, if it's one made below.
 +        if AnisetteConfigManager.shared.anisetteAdiBlob != nil,
++           let identifier = AnisetteConfigManager.shared.anisetteIdentifier,
++           identifier == UserDefaults.standard.string(forKey: Self.provisionedIdentityKey),
++           await AnisetteConfigManager.shared.loadConfig().clientInfo == Self.reportedMac.clientInfo,
 +           (try? await self.getAnisetteData()) != nil {
 +            do {
 +                return try await self.attemptSignIn(appleID: appleID, password: password)
-+            } catch where identityRefused(error) {
-+                self.debugLog("[SignInOperation] Apple refused the anisette identity; renewing it")
++            } catch where identityRefused(error) || identityMismatched(error) {
++                self.debugLog("[SignInOperation] Apple refused the anisette identity; renewing it: \(error)")
 +            }
 +        }
 +
 +        var tried = 0
++        var mismatches = 0
 +        var serverFailure: Error?
 +        var serversUsed = 0
 +        for server in Self.macAnisetteServers where serversUsed < Self.serversToTry {
@@ -66,10 +83,14 @@ index 1ff9135..f8b67c2 100644
 +                    continue
 +                }
 +                tried += 1
++                UserDefaults.standard.set(AnisetteConfigManager.shared.anisetteIdentifier, forKey: Self.provisionedIdentityKey)
 +                do {
 +                    return try await self.attemptSignIn(appleID: appleID, password: password)
 +                } catch where identityRefused(error) {
-+                    self.debugLog("[SignInOperation] Apple refused identity \(tried) (-29004)")
++                    self.debugLog("[SignInOperation] Apple refused identity \(tried): \(error)")
++                } catch where identityMismatched(error) && mismatches < Self.maxMismatches {
++                    mismatches += 1
++                    self.debugLog("[SignInOperation] Identity \(tried) mismatched: \(error)")
 +                }
 +            }
 +        }
@@ -87,9 +108,9 @@ index 1ff9135..f8b67c2 100644
 +        AnisetteConfigManager.shared.anisetteIdentifier = UUID().uuidString
 +    }
 +
-+    /// Uses `server` only, reporting the Mac it says it is. False if it can't be used.
++    /// Uses `server` only, reporting `reportedMac`.
 +    private func useAnisetteServer(_ server: String) async -> Bool {
-+        guard let url = URL(string: server + "/v3/client_info") else { return false }
++        guard let url = URL(string: server) else { return false }
 +
 +        // The list is empty until its first sync, which on-device anisette (the default) skips.
 +        var servers = await AnisetteServersManager.shared.loadLocalServers()
@@ -103,23 +124,13 @@ index 1ff9135..f8b67c2 100644
 +            await AnisetteServersManager.shared.saveLocalServers(servers)
 +        }
 +
-+        var request = URLRequest(url: url)
-+        request.timeoutInterval = 10
-+        var info: [String: String] = [:]
-+        if let (data, _) = try? await URLSession.shared.data(for: request),
-+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
-+            info = json
-+        } else if !server.hasSuffix("ani.sidestore.io") {
-+            self.debugLog("[SignInOperation] Anisette server \(server) gave no client info")
-+            return false
-+        }
-+        let clientInfo = info["client_info"].flatMap { $0.isEmpty ? nil : $0 } ?? Self.knownMac.clientInfo
-+        let userAgent = info["user_agent"].flatMap { $0.isEmpty ? nil : $0 } ?? Self.knownMac.userAgent
 +        var config = await AnisetteConfigManager.shared.loadConfig()
-+        config.clientInfo = clientInfo.replacingOccurrences(of: "<macOS;", with: "<Mac OS X;")
-+        config.userAgent = userAgent
++        config.clientInfo = Self.reportedMac.clientInfo
++        config.userAgent = Self.reportedMac.userAgent
 +        config.customDeviceID = nil
 +        config.customLocalUserID = nil
++        config.customSerialNumber = nil
++        config.customRoutingInfo = nil
 +        await AnisetteConfigManager.shared.saveConfig(config)
 +
 +        UserDefaults.standard.useOnDeviceAnisette = false
