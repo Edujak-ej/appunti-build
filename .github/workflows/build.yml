@@ -1,0 +1,87 @@
+name: build
+
+on:
+  push:
+    paths: ['.github/workflows/build.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  SIDESTORE_COMMIT: 6c257acf15ef95a47759aaf4ff73819d5305d03a
+  SIDESIGN_BASE: 752d1ef602aa792a432ffa1e71646dc1ecf7363c
+  SIDESIGN_FIX: 8f2154754f7b8f3d86ece34a1afb14be4ca63c62
+  DYLIBIFY_SHA256: 6d23f6a2fc4d8442f87caa1161aebe6ecaafd0e8c41ce205da007efb04fc82c7
+  OUT: build.ipa
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '27.2'
+
+      - name: Sorgenti
+        uses: actions/checkout@v6
+        with:
+          repository: LiveContainer/SideStore
+          ref: ${{ env.SIDESTORE_COMMIT }}
+          submodules: recursive
+          path: ss
+
+      - name: Patch
+        run: |
+          cd ss/Dependencies/SideSign
+          test "$(git rev-parse HEAD)" = "$SIDESIGN_BASE"
+          git fetch --depth 2 origin "$SIDESIGN_FIX"
+          git diff "$SIDESIGN_BASE" "$SIDESIGN_FIX" -- Sources > "$RUNNER_TEMP/fix.diff"
+          test -s "$RUNNER_TEMP/fix.diff"
+          git apply "$RUNNER_TEMP/fix.diff"
+          git diff --stat
+          grep -q 'X-Apple-Client-App-Name' Sources/DeveloperPortal/Authentication.swift
+
+      - run: brew install ldid xcbeautify
+
+      - name: Compila
+        run: |
+          cd ss
+          python3 scripts/ci/workflow.py build
+          test -f SideStore.ipa
+
+      - name: Pacchetto
+        run: |
+          mkdir pkg && cd pkg
+          curl -fsSL --retry 3 -o lc.ipa "https://github.com/LiveContainer/LiveContainer/releases/download/nightly/LiveContainer%2BSideStore.ipa"
+          curl -fsSL --retry 3 -o dylibify "https://github.com/LiveContainer/dylibify/releases/download/1.0/dylibify"
+          echo "$DYLIBIFY_SHA256  dylibify" | shasum -a 256 -c -
+          chmod +x dylibify
+          mkdir new && unzip -q ../ss/SideStore.ipa -d new
+          unzip -q lc.ipa
+          FW=Payload/LiveContainer.app/Frameworks/SideStoreApp.framework
+          V=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$FW/Info.plist")
+          echo "SideStore ufficiale nel pacchetto: $V"
+          # il binario va sostituito solo se risorse e codice sono dello stesso commit
+          case "$V" in *"${SIDESTORE_COMMIT:0:7}"*) ;; *) echo "::error::La nightly ufficiale ora contiene un altro SideStore ($V)"; exit 1;; esac
+          ./dylibify new/Payload/SideStore.app/SideStore SideStore.dylib
+          mv SideStore.dylib "$FW/SideStore"
+          chmod 755 "$FW/SideStore"
+          ldid -S"" "$FW/SideStore"
+          file "$FW/SideStore" | grep -q 'shared library'
+          grep -q 'X-Apple-Client-App-Name' "$FW/SideStore"
+          zip -qry "../$OUT" Payload
+          cd .. && unzip -tq "$OUT" && ls -l "$OUT" && shasum -a 256 "$OUT"
+
+      - name: Pubblica
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v${{ github.run_number }}" "$OUT" -R "$GITHUB_REPOSITORY" \
+            --title "Build ${{ github.run_number }}" \
+            --notes "Build ${{ github.run_number }}"
